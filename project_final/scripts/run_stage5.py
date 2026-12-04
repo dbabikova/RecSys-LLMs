@@ -3,10 +3,11 @@
 import argparse
 from pathlib import Path
 
+import numpy as np
 from threadpoolctl import threadpool_limits
 
 from classical_data import load_window
-from report_classical import baseline_predictions, time_baseline
+from report_classical import baseline_predictions, time_baseline, user_scores
 from run_classical import BASELINES, GRID, VAL_RESULTS, inputs, read_json, save, sha256, write_json
 from stage5_caps import CAP_METHODS, evaluate
 from stage5_segments import select_v2, stages
@@ -17,7 +18,6 @@ STAGE_GRID = PROJECT / "STAGE5_GRID.json"
 RULES = PROJECT / "results/STAGE5_RULES.md"
 LOCK = PROJECT / "results/stage5_val_lock.json"
 DEV = PROJECT / "results/stage5_dev_evidence.json"
-DIAGNOSTICS = PROJECT / "outputs/diagnostics"
 COMPARE_TO = ("latest_buy_or_sell", "repeat_pop")
 
 
@@ -80,9 +80,75 @@ def run_val(data, truth, source_dir, grid, prior):
     print(f"VAL team method: {shortlist[0]}", flush=True)
 
 
+def stage2_dev_scores(prior):
+    out = PROJECT / "outputs/dev"
+    table = (PROJECT / "results/classical.md").read_text(encoding="utf-8").splitlines()
+    baseline_times = {}
+    for line in table:
+        if line.startswith("| "):
+            row = [field.strip() for field in line.strip("|").split("|")]
+            if row[0] in BASELINES:
+                baseline_times[row[0]] = float(row[6])
+    baseline = read_json(out / "baselines/metrics.json")["methods"]
+    scores = {method: {**baseline[method], "recommend_seconds": baseline_times[method]}
+              for method in BASELINES}
+    scores.update({method: read_json(out / method / "metrics.json") for method in prior})
+    return scores
+
+
+def comparisons(methods, scores, users, grid):
+    out = PROJECT / "outputs/dev"
+
+    def load(method):
+        baseline = method in BASELINES
+        path = out / ("baselines" if baseline else method) / "per_user.csv"
+        values = user_scores(path, users, method if baseline else None)
+        if abs(values.mean() - scores[method]["ndcg_at_10"]) > 1e-12:
+            raise ValueError(f"{method}: saved per-user scores differ from the DEV mean")
+        return values
+
+    cached = {method: load(method) for method in dict.fromkeys((*methods, *COMPARE_TO))}
+    picks = np.random.default_rng(grid["seed"]).integers(
+        0, len(users), size=(grid["bootstrap_repeats"], len(users)))
+    result = {}
+    for method in methods:
+        result[method] = {}
+        for ref in COMPARE_TO:
+            diff = cached[method] - cached[ref]
+            low, high = np.quantile(diff[picks].mean(axis=1), [0.025, 0.975])
+            result[method][ref] = {"delta": float(diff.mean()), "low": float(low), "high": float(high)}
+    return result
+
+
+def run_dev(data, truth, source_dir, grid, prior, locked):
+    current_hashes = (sha256(STAGE_GRID), sha256(RULES), sha256(VAL_RESULTS))
+    locked_hashes = tuple(locked[key] for key in (
+        "stage5_grid_sha256", "rules_sha256", "stage2_selection_sha256"))
+    if locked_hashes != current_hashes:
+        raise ValueError("VAL lock no longer matches the selection rules or frozen parameters")
+    if set(locked["chosen_caps"]) != set(CAP_METHODS):
+        raise ValueError("VAL lock does not select one cap per family")
+
+    segments = stages("dev", data, truth, source_dir, prior["ppr"])
+    scores, validations = stage2_dev_scores(prior), {}
+    for method, params in locked["chosen_caps"].items():
+        if params != cap_params(method, params["cap"], prior) or params["cap"] not in grid["caps"]:
+            raise ValueError(f"{method}: parameters differ from the frozen model or cap grid")
+        save("dev", method, data, evaluate(method, params, data, truth))
+        scores[method] = read_json(PROJECT / "outputs/dev" / method / "metrics.json")
+        validations[method] = scores[method]["prediction_validation"]
+    methods = tuple(dict.fromkeys((*CAP_METHODS, locked["team_method"])))
+    paired = comparisons(methods, scores, data.users, grid)
+    write_json(DEV, {
+        "val_lock_sha256": sha256(LOCK),
+        "segments": {key: segments[key] for key in locked["allowed_segments"]},
+        "methods": scores, "pairwise": paired, "validation": validations,
+    })
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("window", choices=("val",))
+    parser.add_argument("window", choices=("val", "dev"))
     parser.add_argument("--starter", type=Path)
     parser.add_argument("--data-dir", type=Path)
     args = parser.parse_args()
@@ -90,7 +156,10 @@ def main():
     grid, prior = read_json(STAGE_GRID), stage2_choices()
     with threadpool_limits(limits=1):
         data, truth = load_window(args.window, protocol["windows"][args.window], starter, source_dir)
-        run_val(data, truth, source_dir, grid, prior)
+        if args.window == "val":
+            run_val(data, truth, source_dir, grid, prior)
+        else:
+            run_dev(data, truth, source_dir, grid, prior, read_json(LOCK))
 
 
 if __name__ == "__main__":
