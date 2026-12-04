@@ -1,6 +1,7 @@
 """Lock stage-five choices on VAL and evaluate the chosen caps on DEV."""
 
 import argparse
+import hashlib
 from pathlib import Path
 
 import numpy as np
@@ -8,7 +9,7 @@ from threadpoolctl import threadpool_limits
 
 from classical_data import load_window
 from report_classical import baseline_predictions, time_baseline, user_scores
-from run_classical import BASELINES, GRID, VAL_RESULTS, inputs, read_json, save, sha256, write_json
+from run_classical import BASELINES, GRID, VAL_RESULTS, inputs, read_json, save, write_json
 from stage5_caps import CAP_METHODS, evaluate
 from stage5_segments import select_v2, stages
 from validate_predictions import PROJECT
@@ -21,9 +22,13 @@ DEV = PROJECT / "results/stage5_dev_evidence.json"
 COMPARE_TO = ("latest_buy_or_sell", "repeat_pop")
 
 
+def text_digest(path):
+    return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+
+
 def stage2_choices():
     stage2 = read_json(VAL_RESULTS)
-    if stage2["grid_sha256"] != sha256(GRID):
+    if stage2["grid_sha256"] != text_digest(GRID):
         raise ValueError("Stage-two VAL choices differ from the frozen grid")
     return stage2["selected"]
 
@@ -71,8 +76,8 @@ def run_val(data, truth, source_dir, grid, prior):
         picked[method] = best[0]["params"]
     shortlist = method_order(candidates, grid["method_ndcg_tolerance_exclusive"])
     write_json(LOCK, {
-        "stage5_grid_sha256": sha256(STAGE_GRID), "rules_sha256": sha256(RULES),
-        "stage2_selection_sha256": sha256(VAL_RESULTS),
+        "stage5_grid_sha256": text_digest(STAGE_GRID), "rules_sha256": text_digest(RULES),
+        "stage2_selection_sha256": text_digest(VAL_RESULTS),
         "segment": segment, "allowed_segments": allowed, "cap_trials": trials,
         "chosen_caps": picked, "candidates": candidates, "shortlist": shortlist,
         "team_method": shortlist[0],
@@ -121,7 +126,7 @@ def comparisons(methods, scores, users, grid):
 
 
 def run_dev(data, truth, source_dir, grid, prior, locked):
-    current_hashes = (sha256(STAGE_GRID), sha256(RULES), sha256(VAL_RESULTS))
+    current_hashes = (text_digest(STAGE_GRID), text_digest(RULES), text_digest(VAL_RESULTS))
     locked_hashes = tuple(locked[key] for key in (
         "stage5_grid_sha256", "rules_sha256", "stage2_selection_sha256"))
     if locked_hashes != current_hashes:
@@ -140,7 +145,7 @@ def run_dev(data, truth, source_dir, grid, prior, locked):
     methods = tuple(dict.fromkeys((*CAP_METHODS, locked["team_method"])))
     paired = comparisons(methods, scores, data.users, grid)
     write_json(DEV, {
-        "val_lock_sha256": sha256(LOCK),
+        "val_lock_sha256": text_digest(LOCK),
         "segments": {key: segments[key] for key in locked["allowed_segments"]},
         "methods": scores, "pairwise": paired, "validation": validations,
     })
