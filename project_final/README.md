@@ -1,5 +1,7 @@
 # FAR-Trans Ranker. Этап 1
 
+Работа продолжается в [alinadmitrakova10/far-trans-llm4rec, ветка final/team5](https://github.com/alinadmitrakova10/far-trans-llm4rec/tree/final/team5).
+
 [Воспроизводимость HW2](REPRO_CHECK.md) · [Dev-протокол](DEV_PROTOCOL.md) · [Результаты бейзлайнов](results/baselines.md)
 
 ## Воспроизведение
