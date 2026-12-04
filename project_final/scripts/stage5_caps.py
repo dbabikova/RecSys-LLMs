@@ -20,12 +20,12 @@ def evaluate(method, params, data, truth):
     start = perf_counter()
     candidates = base_recommend() if base_recommend else repeat(())
     rankings, additions = [], 0
-    for _, own, base in zip(data.users, repeat_candidates(), candidates):
+    for own, base in zip(repeat_candidates(), candidates):
         seen = set(own)
         prefix = own[:cap]
         remaining = 10 - len(prefix)
-        unique_base = dict.fromkeys(isin for isin in base if isin not in seen)
-        selected = list(islice(unique_base, remaining))
+        # The PPR score order contains unique column indices.
+        selected = list(islice((isin for isin in base if isin not in seen), remaining))
         seen.update(selected)
         needed = remaining - len(selected)
         fills = list(islice((isin for isin in data.popularity if isin not in seen), needed))
