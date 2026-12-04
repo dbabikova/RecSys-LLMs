@@ -236,13 +236,44 @@ def run_windows(starter, data, sources):
         })
 
 
+def report():
+    lines = [
+        "# FAR-Trans. Бейзлайны на VAL и DEV",
+        "",
+        "Время в таблице — wall-clock одного вызова стартера на окно. "
+        "В него входят загрузка данных, расчёт четырёх бейзлайнов, оценка и запись файлов.",
+        "",
+        "| Окно | Метод | Users | Nonempty users | nDCG@10 all | nDCG@10 nonempty | Время окна, с |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for name in WINDOWS:
+        out = PROJECT / "outputs" / name / "baselines"
+        metrics = read_json(out / "metrics.json")
+        runtime = read_json(out / "runtime.json")
+        require(metrics["protocol_hash"] == runtime["protocol_hash"],
+                f"{name}: metrics and runtime belong to different protocols")
+        for method in METHODS:
+            scores = metrics["methods"][method]
+            all_score, nonempty_score = (scores[key] for key in SCORES)
+            lines.append(
+                f"| {name.upper()} | {method} | {scores['users']} | {scores['nonempty_truth_users']} | "
+                f"{all_score:.6f} | {nonempty_score:.6f} | {runtime['seconds']:.2f} |"
+            )
+    results = PROJECT / "results"
+    results.mkdir(exist_ok=True)
+    (results / "baselines.md").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     steps = {"repro": repro, "freeze": freeze, "run": run_windows}
-    parser.add_argument("step", choices=steps)
+    parser.add_argument("step", choices=(*steps, "report"))
     parser.add_argument("--starter", type=Path, default=SOURCE)
     parser.add_argument("--data-dir", type=Path, default=DATA)
     args = parser.parse_args()
+    if args.step == "report":
+        report()
+        return
     sources = check_inputs(args.starter, args.data_dir)
     steps[args.step](args.starter, args.data_dir, sources)
 
