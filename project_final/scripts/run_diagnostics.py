@@ -11,6 +11,7 @@ from classical_data import load_window
 from diagnostic_pools import pool_metrics, pool_orders
 from diagnostic_positions import attribute, rankings
 from diagnostic_repeat_cap import repeat_cap
+from diagnostic_report import render
 from diagnostic_segments import ORACLE, segment_metrics
 from diagnostic_truth import histories, partition_truth
 from run_classical import GRID, VAL_RESULTS, inputs, read_json, sha256, write_json
@@ -121,17 +122,26 @@ def write_proposal(val, choice):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("window", choices=("val",))
+    parser.add_argument("window", choices=("val", "dev"))
     parser.add_argument("--starter", type=Path)
     parser.add_argument("--data-dir", type=Path)
     args = parser.parse_args()
     protocol, starter, source_dir = inputs(args.starter, args.data_dir)
-    val = diagnose("val", protocol, starter, source_dir)
-    choice = choose(val)
-    write_proposal(val, choice)
-    WORK.mkdir(parents=True, exist_ok=True)
-    write_json(WORK / "val.json", {"summary": val, "choice": choice, "proposal_sha256": sha256(PROPOSAL)})
-    print(json.dumps(choice))
+    if args.window == "val":
+        val = diagnose("val", protocol, starter, source_dir)
+        choice = choose(val)
+        write_proposal(val, choice)
+        WORK.mkdir(parents=True, exist_ok=True)
+        write_json(WORK / "val.json", {"summary": val, "choice": choice, "proposal_sha256": sha256(PROPOSAL)})
+        print(json.dumps(choice))
+    else:
+        locked = read_json(WORK / "val.json")
+        if locked["proposal_sha256"] != sha256(PROPOSAL):
+            raise ValueError("VAL proposal changed after selection")
+        dev_path = WORK / "dev.json"
+        write_json(dev_path, diagnose("dev", protocol, starter, source_dir))
+        report = render(locked["summary"], read_json(dev_path), locked["choice"], gap, POOL_LABELS)
+        (PROJECT / "results/diagnostics.md").write_text(report, encoding="utf-8", newline="\n")
 
 
 if __name__ == "__main__":
