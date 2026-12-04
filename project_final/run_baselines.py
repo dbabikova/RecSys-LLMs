@@ -4,10 +4,12 @@ import argparse
 import hashlib
 import json
 import os
+import runpy
 import subprocess
 import sys
 from pathlib import Path
 from time import perf_counter
+from types import SimpleNamespace
 
 
 PROJECT = Path(__file__).resolve().parent
@@ -18,6 +20,12 @@ METHODS = ("popularity", "cbf", "latest_buy", "latest_buy_or_sell")
 SCORES = ("ndcg_at_10", "ndcg_at_10_nonempty")
 COUNTS = ("users", "nonempty_truth_users", "empty_truth_users")
 TOLERANCE = 1e-9
+WINDOWS = {
+    "val": ("2021-05-01", "hyperparameter selection only"),
+    "dev": ("2021-07-01", "final method comparison"),
+}
+HORIZON = 60
+DEV_LABEL_LIMIT = "2021-09-01"
 
 
 def read_json(path):
@@ -27,6 +35,10 @@ def read_json(path):
 def sha256(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8", newline="\n")
 
 
 def require(condition, message):
@@ -102,14 +114,96 @@ def repro(starter, data, sources):
     require(passed, "HW2 reproduction differs. See REPRO_CHECK.md.")
 
 
+def freeze(starter_path, data, sources):
+    repro_dir = PROJECT / "outputs/repro/baselines"
+    repro_protocol = read_json(repro_dir / "protocol.json")
+    reported_hash = repro_protocol.pop("protocol_hash")
+    computed_hash = hashlib.sha256(json.dumps(repro_protocol, sort_keys=True).encode()).hexdigest()
+    reference = read_json(HW2 / "hw2/JUNE_RESULTS.json")["shared_baselines"]
+    observed = read_json(repro_dir / "metrics.json")["methods"]
+    require(reported_hash == computed_hash == sources["protocol_hash"],
+            "Run a successful HW2 reproduction before freezing VAL and DEV.")
+    require(all(abs(observed[m][key] - reference[m][key]) <= TOLERANCE
+                for m in METHODS for key in SCORES), "HW2 reproduction scores differ.")
+    teaching = set(repro_protocol["users"])
+    require(len(repro_protocol["users"]) == len(teaching) == 100, "Incorrect HW2 cohort size")
+
+    starter = SimpleNamespace(**runpy.run_path(str(starter_path)))
+    protocol = {
+        "starter": {
+            "repository": "dryjins/RecSys-LLMs",
+            "commit": "08d4e7343f65dc1ffe11113d11b497c74d163d4c",
+            "path": "project/far-trans/starter.py",
+            "upstream_sha256": "c19b21adeb824737d09835fb5b8818e2d310fee83e5af909eaf8897ea1705b24",
+            "local_hw2_path": SOURCE.relative_to(PROJECT.parent).as_posix(),
+            "sha256": sources["local_input_sha256"]["starter_used_in_colab.py"],
+        },
+        "data_directory": DATA.relative_to(PROJECT.parent).as_posix(),
+        "source_csv_sha256": sources["source_csv_sha256"],
+        "hw2_protocol_hash": reported_hash,
+        "hw2_users_excluded": len(teaching),
+        "rules": {
+            "cohort": "warm",
+            "warm": "customer profile before cutoff and at least one historical eligible Buy",
+            "eligible_assets": "latest metadata before cutoff and a positive close price before cutoff",
+            "history": "strictly before cutoff",
+            "truth": "distinct eligible assets bought in [cutoff, end_exclusive)",
+            "duplicate_policy": "exclude exact full-row duplicates",
+            "negative_transaction_ids": "excluded",
+            "repeat_allowed": True,
+            "k": 10,
+            "candidate_count": 50,
+            "empty_truth_ndcg_at_10": 0,
+            "user_cap": 2000,
+            "user_order": "ascending (SHA-256 of UTF-8 string '42:' + user_id, user_id)",
+            "seed": 42,
+        },
+        "windows": {},
+    }
+    for name, (cutoff, purpose) in WINDOWS.items():
+        assets, profiles, history, truth, end, _ = starter.load_data(data, cutoff, HORIZON)
+        warm = starter.select_users(profiles, history, "warm", 0, None)
+        available = [uid for uid in warm if uid not in teaching]
+        users = available[:protocol["rules"]["user_cap"]]
+        users_path = PROJECT / f"users_{name}.txt"
+        users_path.write_text("\n".join(users) + "\n", encoding="utf-8", newline="\n")
+        protocol["windows"][name] = {
+            "purpose": purpose,
+            "cutoff": cutoff,
+            "horizon_days": HORIZON,
+            "end_exclusive": end,
+            "warm_users_after_hw2_exclusion": len(available),
+            "users": len(users),
+            "users_file": users_path.name,
+            "users_sha256": sha256(users_path),
+            "nonempty_truth_users": sum(bool(truth.get(uid)) for uid in users),
+            "eligible_assets": len(assets),
+        }
+        if name == "dev":
+            pairs = {(uid, isin) for uid in users for isin in truth.get(uid, ())}
+            dates = [
+                row["timestamp"][:10]
+                for row in starter.rows(data / "transactions.csv")
+                if (row["customerID"], row["ISIN"]) in pairs
+                and row["transactionType"] == "Buy" and int(row["transactionID"]) >= 0
+                and cutoff <= row["timestamp"][:10] < end
+            ]
+            # Exact duplicate source rows have the same date and cannot change the maximum.
+            require(dates and max(dates) < DEV_LABEL_LIMIT, "DEV labels violate the date limit")
+            protocol["windows"][name]["last_label_date"] = max(dates)
+            protocol["windows"][name]["last_label_date_upper_bound_exclusive"] = DEV_LABEL_LIMIT
+            protocol["windows"][name]["last_label_date_check_passed"] = True
+    write_json(PROJECT / "DEV_PROTOCOL.json", protocol)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("step", choices=("repro",))
+    parser.add_argument("step", choices=("repro", "freeze"))
     parser.add_argument("--starter", type=Path, default=SOURCE)
     parser.add_argument("--data-dir", type=Path, default=DATA)
     args = parser.parse_args()
     sources = check_inputs(args.starter, args.data_dir)
-    repro(args.starter, args.data_dir, sources)
+    {"repro": repro, "freeze": freeze}[args.step](args.starter, args.data_dir, sources)
 
 
 if __name__ == "__main__":
