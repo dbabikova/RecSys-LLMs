@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import platform
 import runpy
 import subprocess
 import sys
@@ -196,14 +197,54 @@ def freeze(starter_path, data, sources):
     write_json(PROJECT / "DEV_PROTOCOL.json", protocol)
 
 
+def run_windows(starter, data, sources):
+    frozen = read_json(PROJECT / "DEV_PROTOCOL.json")
+    require(frozen["source_csv_sha256"] == sources["source_csv_sha256"]
+            and frozen["starter"]["sha256"] == sources["local_input_sha256"]["starter_used_in_colab.py"],
+            "Inputs differ from the frozen protocol")
+    for name, window in frozen["windows"].items():
+        users_path = PROJECT / window["users_file"]
+        require(sha256(users_path) == window["users_sha256"], f"{name}: user file SHA-256 differs")
+        users = users_path.read_text(encoding="utf-8").splitlines()
+        metrics, protocol, elapsed = run_starter(
+            starter, data, name, "--cutoff", window["cutoff"],
+            "--horizon-days", str(window["horizon_days"]), "--cohort", "warm",
+            "--users-file", str(users_path), "--candidate-count", "50",
+        )
+        require(protocol["cutoff"] == window["cutoff"]
+                and protocol["end_exclusive"] == window["end_exclusive"]
+                and protocol["cohort_selection"] == "warm"
+                and protocol["users"] == users and len(users) == window["users"]
+                and protocol["candidate_count"] == 50 and protocol["k"] == 10
+                and not protocol["exclude_seen"]
+                and protocol["source_sha256"] == frozen["source_csv_sha256"]
+                and len(protocol["eligible_assets"]) == window["eligible_assets"],
+                f"{name}: starter protocol differs from frozen settings")
+        require(set(metrics["methods"]) == set(METHODS) and not metrics["custom_failures"],
+                f"{name}: unexpected methods or failures")
+        for method, scores in metrics["methods"].items():
+            require(scores["users"] == window["users"]
+                    and scores["nonempty_truth_users"] == window["nonempty_truth_users"],
+                    f"{name}/{method}: evaluation cohort size differs")
+        write_json(PROJECT / "outputs" / name / "baselines" / "runtime.json", {
+            "seconds": elapsed,
+            "scope": "one wall-clock starter invocation covering data loading, all four baselines, evaluation and output",
+            "protocol_hash": protocol["protocol_hash"],
+            "python": platform.python_version(),
+            "platform": platform.system(),
+            "python_hash_seed": 42,
+        })
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("step", choices=("repro", "freeze"))
+    steps = {"repro": repro, "freeze": freeze, "run": run_windows}
+    parser.add_argument("step", choices=steps)
     parser.add_argument("--starter", type=Path, default=SOURCE)
     parser.add_argument("--data-dir", type=Path, default=DATA)
     args = parser.parse_args()
     sources = check_inputs(args.starter, args.data_dir)
-    {"repro": repro, "freeze": freeze}[args.step](args.starter, args.data_dir, sources)
+    steps[args.step](args.starter, args.data_dir, sources)
 
 
 if __name__ == "__main__":
